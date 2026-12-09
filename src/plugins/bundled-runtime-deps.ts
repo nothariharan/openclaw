@@ -9,6 +9,7 @@ import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { createLowDiskSpaceWarning } from "../infra/disk-space.js";
 import { resolveHomeRelativePath } from "../infra/home-dir.js";
 import { createNpmProjectInstallEnv } from "../infra/npm-install-env.js";
+import { getProcessStartTime } from "../shared/pid-alive.js";
 import { normalizeOptionalLowercaseString } from "../shared/string-coerce.js";
 import { sanitizeTerminalText } from "../terminal/safe-text.js";
 import { beginBundledRuntimeDepsInstall } from "./bundled-runtime-deps-activity.js";
@@ -456,8 +457,11 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
+const CURRENT_PROCESS_STARTTIME = getProcessStartTime(process.pid);
+
 type RuntimeDepsLockOwner = {
   pid?: number;
+  starttime?: number;
   createdAtMs?: number;
   ownerFileState: "ok" | "missing" | "invalid";
   ownerFilePath: string;
@@ -501,6 +505,7 @@ function readRuntimeDepsLockOwner(lockDir: string): RuntimeDepsLockOwner {
   }
   return {
     pid: typeof owner?.pid === "number" ? owner.pid : undefined,
+    starttime: typeof owner?.starttime === "number" ? owner.starttime : undefined,
     createdAtMs: typeof owner?.createdAtMs === "number" ? owner.createdAtMs : undefined,
     ownerFileState,
     ownerFilePath,
@@ -524,12 +529,32 @@ function latestFiniteMs(values: readonly (number | undefined)[]): number | undef
 }
 
 function shouldRemoveRuntimeDepsLock(
-  owner: Pick<RuntimeDepsLockOwner, "pid" | "createdAtMs" | "lockDirMtimeMs" | "ownerFileMtimeMs">,
+  owner: Pick<
+    RuntimeDepsLockOwner,
+    "pid" | "starttime" | "createdAtMs" | "lockDirMtimeMs" | "ownerFileMtimeMs"
+  >,
   nowMs: number,
   isAlive: (pid: number) => boolean = isProcessAlive,
+  readStarttime: (pid: number) => number | null = getProcessStartTime,
 ): boolean {
   if (typeof owner.pid === "number") {
-    return !isAlive(owner.pid);
+    if (!isAlive(owner.pid)) {
+      return true;
+    }
+    // PID is alive, but inside Docker the new process can share the same
+    // PID as the dead writer. If we recorded the writer's start-time and we
+    // can read the live PID's start-time, mismatch means a different
+    // incarnation owns this PID now and the lock is stale. When start-time
+    // evidence is unavailable on either side, fall through to the existing
+    // PID-alive-means-fresh behavior so legacy locks keep working as
+    // before.
+    if (typeof owner.starttime === "number") {
+      const liveStarttime = readStarttime(owner.pid);
+      if (liveStarttime !== null && liveStarttime !== owner.starttime) {
+        return true;
+      }
+    }
+    return false;
   }
 
   if (typeof owner.createdAtMs === "number") {
@@ -614,7 +639,17 @@ export function withBundledRuntimeDepsFilesystemLock<T>(
       try {
         fs.writeFileSync(
           path.join(lockDir, BUNDLED_RUNTIME_DEPS_LOCK_OWNER_FILE),
-          `${JSON.stringify({ pid: process.pid, createdAtMs: Date.now() }, null, 2)}\n`,
+          `${JSON.stringify(
+            {
+              pid: process.pid,
+              ...(typeof CURRENT_PROCESS_STARTTIME === "number"
+                ? { starttime: CURRENT_PROCESS_STARTTIME }
+                : {}),
+              createdAtMs: Date.now(),
+            },
+            null,
+            2,
+          )}\n`,
           "utf8",
         );
       } catch (ownerWriteError) {
@@ -2387,7 +2422,17 @@ async function withBundledRuntimeDepsInstallRootLockAsync<T>(
       try {
         fs.writeFileSync(
           path.join(lockDir, BUNDLED_RUNTIME_DEPS_LOCK_OWNER_FILE),
-          `${JSON.stringify({ pid: process.pid, createdAtMs: Date.now() }, null, 2)}\n`,
+          `${JSON.stringify(
+            {
+              pid: process.pid,
+              ...(typeof CURRENT_PROCESS_STARTTIME === "number"
+                ? { starttime: CURRENT_PROCESS_STARTTIME }
+                : {}),
+              createdAtMs: Date.now(),
+            },
+            null,
+            2,
+          )}\n`,
           "utf8",
         );
       } catch (ownerWriteError) {
